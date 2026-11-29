@@ -60,7 +60,7 @@ dev = [
     # source (#136): commitizen, which needs PyYAML, and PyYAML stay out of
     # 3.15. Drop the markers once PyYAML has wheels for 3.15.
     "commitizen ==4.20.1; python_version < '3.15'",
-    "coverage ==7.17.5",
+    "coverage ==7.18.0",
     "prek ==0.5.12",
     "ruff ==0.17.6",
     "pyrefly ==1.5.0",
