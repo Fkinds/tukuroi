@@ -1,6 +1,33 @@
 # Changelog
 
+## v3.0.2 (2026-12-10)
+
+v3.0.1 was tagged but not published to PyPI: this is the first version on PyPI
+with its fix, the last one below.
+
+### Fix
+
+- **names**: `qualified_names` follows two more rules of the scopes of Python.
+  An import under `global` or `nonlocal` binds the name in the scope that the
+  statement names, the module or the function around; one under `global` in a
+  function is not in `bindings`, so `add_import` still adds an import of its
+  own. In a class body, a name that the class binds is that of the module
+  before its first binding in the class, and that of the class from there on.
+  Annotations and `type` statements, evaluated later, read the names that the
+  class binds anywhere in its body, and otherwise those of the module:
+  `date: date` in a dataclass is `datetime.date`. A private name of a class
+  (`__x`) imported in the class or in a method is found there. The rules guide
+  says what is not followed.
+- **lsp**: the extra `lsp` takes pygls 3 (`pygls ~=3.0.0`) in place of pygls
+  2.1.
+- **config**: a rule named in a package (`myrules:NoPrint`) is imported from
+  the modules that define it, not from every module of the package: a module
+  that does not import yet no longer breaks it. When another module of the
+  package fails, the error says which. (The fix of v3.0.1.)
+
 ## v3.0.1 (2026-11-16)
+
+Tagged, but not published to PyPI: v3.0.2 has its fix.
 
 ### Fix
 
