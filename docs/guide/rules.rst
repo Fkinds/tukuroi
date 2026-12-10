@@ -136,7 +136,17 @@ that quotes, comments and spacing stay as they are:
   ``t.Callable`` is ``typing.Callable``. It follows the scopes of Python: an
   import in a function counts in that function only, and a parameter, an
   assignment or the target of a comprehension hides an import of the module.
-  In one scope, a name assigned again after its import is not followed.
+  An import under ``global`` or ``nonlocal`` counts in the scope that the
+  statement names; one under ``global`` is not in ``bindings``, for the module
+  has it only once the function runs. In a module or a function, a name
+  assigned again after its import is not followed. In a class body, a name
+  that the class binds is that of the module before its first binding in the
+  class, by the place in the text: a loop, a branch, ``del`` or the end of an
+  ``except`` is not followed. Annotations and ``type`` statements are
+  evaluated later, and read the names that the class binds anywhere in its
+  body, but not in a function or a class of the body with type parameters. A
+  private name of a class (``__x``) is found in its scope as Python mangles
+  it, and matched to the imports as it is written.
 - ``tukuroi.core.imports.add_import`` gives the name to use for a module or a
   name of it, and the edit that imports it when the file does not yet.
 - A fix that may leave an import unused names it in ``unused_imports``, by its
