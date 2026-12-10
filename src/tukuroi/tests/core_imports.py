@@ -46,6 +46,19 @@ class AddImportTest(TestCase):
             with self.subTest(label):
                 self.assertEqual(added(text, module, name), (use, text))
 
+    def test_imported_under_global_in_a_function(self) -> None:
+        # The module has the name only once the function runs: it needs its
+        # own import.
+        text = "def f():\n    global dataclass\n    from dataclasses import dataclass\n"
+        source = Source.from_text(text)
+        result = add_import(
+            source, ImportTable.from_source(source), "dataclasses", "dataclass"
+        )
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result.name, "dataclass")
+        self.assertIsNotNone(result.edit)
+
     def test_clash(self) -> None:
         cases = (
             # (label, text, module, name)
