@@ -62,7 +62,7 @@ dev = [
     "commitizen ==4.20.1; python_version < '3.15'",
     "coverage ==7.18.0",
     "prek ==0.6.1",
-    "ruff ==0.17.6",
+    "ruff ==0.17.7",
     "pyrefly ==1.5.3",
     # scripts/repository_settings.py reads .github/repository.yml.
     "pyyaml ==6.0.4; python_version < '3.15'",
