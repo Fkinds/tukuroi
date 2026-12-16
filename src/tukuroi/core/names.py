@@ -933,12 +933,15 @@ def _targets(
     node: ast.GeneratorExp | ast.ListComp | ast.SetComp | ast.DictComp,
     private: _Private | None,
 ) -> frozenset[str]:
-    """The names in the targets of the comprehension ``node``, mangled by ``private``."""
+    """
+    The names that the targets of the comprehension ``node`` bind, mangled by
+    ``private``: not those read in them, as ``cache`` in ``cache[0]``.
+    """
     return frozenset(
         _mangle(private, n.id)
         for generator in node.generators
         for n in ast.walk(generator.target)
-        if isinstance(n, ast.Name)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
     )
 
 

@@ -294,6 +294,19 @@ class ScopedImportTableTest(TestCase):
             with self.subTest(label):
                 self.assertEqual(scoped(code, line, name), names)
 
+    def test_a_name_read_in_the_target_of_a_comprehension(self) -> None:
+        cases = (
+            # (label, code, line and name read there)
+            ("in a function", "import os as cache\ndef f(ys):\n    return [0 for cache[0] in ys]\n", (3, "cache")),
+            ("at the level of the module", "import os as cache\nxs = [0 for cache[0] in ys]\n", (2, "cache")),
+            ("an attribute", "import os as cache\nxs = [0 for cache.x in ys]\n", (2, "cache")),
+            ("in a generator expression", "import os as cache\nxs = (0 for cache[0] in ys)\n", (2, "cache")),
+            ("in a function in one that imports it", "def g():\n    import os as cache\n    def f(ys):\n        return [0 for cache[0] in ys]\n", (4, "cache")),
+        )  # fmt: skip
+        for label, code, (line, name) in cases:
+            with self.subTest(label):
+                self.assertEqual(scoped(code, line, name), {"os"})
+
     def test_a_lambda_in_an_inlined_comprehension(self) -> None:
         # The targets of an inlined comprehension (PEP 709) are not the names
         # of the scope it is in, for a lambda in it either.
