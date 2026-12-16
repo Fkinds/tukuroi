@@ -142,11 +142,16 @@ that quotes, comments and spacing stay as they are:
   assigned again after its import is not followed. In a class body, a name
   that the class binds is that of the module before its first binding in the
   class, by the place in the text: a loop, a branch, ``del`` or the end of an
-  ``except`` is not followed. Annotations and ``type`` statements are
-  evaluated later, and read the names that the class binds anywhere in its
-  body, but not in a function or a class of the body with type parameters. A
-  private name of a class (``__x``) is found in its scope as Python mangles
-  it, and matched to the imports as it is written.
+  ``except`` is not followed. Annotations, ``type`` statements and type
+  parameters see the names of the class around them, but a lambda or a
+  comprehension in them does not: what is evaluated later (annotations, the
+  values of ``type`` statements, bounds and defaults) reads the names that the
+  class binds anywhere in its body; the type parameters and the bases of a
+  generic class, those that it binds before them. An annotation that Python
+  does not evaluate, of a variable in a function or under ``from __future__
+  import annotations``, is read as if it were. A private name of a class
+  (``__x``) is found in its scope as Python mangles it, and matched to the
+  imports as it is written.
 - ``tukuroi.core.imports.add_import`` gives the name to use for a module or a
   name of it, and the edit that imports it when the file does not yet.
 - A fix that may leave an import unused names it in ``unused_imports``, by its

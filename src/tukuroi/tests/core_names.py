@@ -26,10 +26,13 @@ def resolve(code: str, expression: str) -> frozenset[str]:
     return table.qualified_names(node)
 
 
-def scoped(code: str, line: int, name: str) -> frozenset[str]:
+def scoped(
+    code: str, line: int, name: str, context: type[ast.expr_context] = ast.Load
+) -> frozenset[str]:
     """
-    The qualified names of the last ``name`` read on ``line`` of ``code``, with
-    the table of the scopes of ``code`` (#146).
+    The qualified names of the last ``name`` read on ``line`` of ``code`` (or
+    bound there, with ``ast.Store``), with the table of the scopes of ``code``
+    (#146).
     """
     source = Source.from_text(code)
     table = ImportTable.from_source(source)
@@ -39,7 +42,7 @@ def scoped(code: str, line: int, name: str) -> frozenset[str]:
         if isinstance(node, ast.Name)
         and node.id == name
         and node.lineno == line
-        and isinstance(node.ctx, ast.Load)
+        and isinstance(node.ctx, context)
     ]
     return table.qualified_names(max(found, key=lambda n: n.col_offset))
 
@@ -187,6 +190,155 @@ class ScopedImportTableTest(TestCase):
                 code = f"from re import match\nclass A:\n    pass\n    {binds}\n    x = match\n    match = 2\n"
                 line = code.count("\n") - 1
                 self.assertEqual(scoped(code, line, "match"), set())
+
+    def test_annotation_scopes(self) -> None:
+        # Annotations, type statements and type parameters have scopes of their
+        # own (Python Language Reference, 4.2.3): those in a class see the names
+        # of the class, but a lambda or a comprehension in them does not.
+        cases = (
+            # (label, code, line and name read there, qualified names)
+            ("a lambda in an annotation of a class", "from re import match\nclass A:\n    match = 1\n    y: (lambda: match)\n", (4, "match"), {RM}),
+            ("a lambda in an annotation of a method", "from re import match\nclass A:\n    match = 1\n    def f(self, y: (lambda: match)): pass\n", (4, "match"), {RM}),
+            ("a comprehension in an annotation of a class", "from re import match\nclass A:\n    match = 1\n    y: [match for _ in ys]\n", (4, "match"), {RM}),
+            ("a comprehension in a type statement of a class", "from re import match\nclass A:\n    match = 1\n    type T = [match for _ in ys]\n", (4, "match"), {RM}),
+            ("a type parameter of a type statement hides the import", "from re import T\ntype X[T] = list[T]\n", (2, "T"), set()),
+            ("a type parameter in an annotation", "from re import T\ndef f[T](x: T): pass\n", (2, "T"), set()),
+            ("a bound reads a type parameter after it", "from re import T\ndef f[U: T, T](): pass\n", (2, "T"), set()),
+            ("a default after a bound reads the class", "from re import match\nclass A:\n    type T[U: int = match] = int\n    match = 1\n", (3, "match"), set()),
+            ("a bound of a second type parameter reads the class", "from re import match\nclass A:\n    type T[U, V: match] = int\n    match = 1\n", (3, "match"), set()),
+            ("a bound of a generic class in a class reads the class", "from re import match\nclass A:\n    class B[T: match]: pass\n    match = 1\n", (3, "match"), set()),
+            ("an annotation of a generic method reads the class", "from re import match\nclass A:\n    def f[T](self, x: match): pass\n    match = 1\n", (3, "match"), set()),
+            ("an annotation in a class in a class sees the inner one only", "from re import match\nclass A:\n    match = 1\n    class B:\n        y: match\n", (5, "match"), {RM}),
+            ("a name that the class declares global", "from re import match\nclass A:\n    global match\n    match = 1\n    y: match\n", (5, "match"), {RM}),
+            ("a decorator of a generic method is out of its type parameters", "from re import T\nclass A:\n    @T\n    def f[T](self): pass\n", (3, "T"), {"re.T"}),
+            # The type parameters of a generic class, with its bases, are
+            # evaluated where they are written.
+            ("a base of a generic class before the class binds the name", "from re import match\nclass A:\n    class B[T](match): pass\n    match = 1\n", (3, "match"), {RM}),
+            ("a base of a generic class after the class binds the name", "from re import match\nclass A:\n    match = 1\n    class B[T](match): pass\n", (4, "match"), set()),
+            ("a keyword of a generic class at the level of the module", "from re import match\nclass B[T](k=match): pass\n", (2, "match"), {RM}),
+            ("a lambda in the second annotation of a class", "from re import match\nclass A:\n    match = 1\n    x: (lambda match: match)\n    y: (lambda: match)\n", (5, "match"), {RM}),
+        )  # fmt: skip
+        for label, code, (line, name), names in cases:
+            with self.subTest(label):
+                self.assertEqual(scoped(code, line, name), names)
+
+    def test_the_order_of_symtable(self) -> None:
+        # The tables of the lambdas of a line are taken in the order that
+        # symtable makes them, which is not always that of the text. The name
+        # read is in the last lambda of the line.
+        cases = (
+            # (label, code, the qualified names)
+            ("the value of a dict comprehension, after its key", "xs = {(lambda: match): (lambda match: match) for _ in ys}", set()),
+            ("the value of a dict comprehension, read outside", "xs = {(lambda match: match): (lambda: match) for _ in ys}", {RM}),
+            ("a condition, before the element", "xs = [(lambda: match) for _ in ys if (lambda match: match)]", set()),
+            ("a condition, before the element, read outside", "xs = [(lambda match: match) for _ in ys if (lambda: match)]", {RM}),
+            ("a condition of a second generator, after its iterable", "xs = [0 for _ in ys for _ in (lambda: match) if (lambda match: match)]", set()),
+            ("a condition of a second generator, read outside", "xs = [0 for _ in ys for _ in (lambda match: match) if (lambda: match)]", {RM}),
+            ("a condition of a third generator", "xs = [0 for _ in ys for _ in zs for _ in (lambda: match) if (lambda match: match)]", set()),
+            ("an annotation of **, before the keyword-only ones", "def f(*, k: (lambda: match), **kw: (lambda match: match)): pass", set()),
+            ("an annotation of **, read outside", "def f(*, k: (lambda match: match), **kw: (lambda: match)): pass", {RM}),
+        )  # fmt: skip
+        for label, line, names in cases:
+            with self.subTest(label):
+                code = f"from re import match\n{line}\n"
+                self.assertEqual(scoped(code, 2, "match"), names)
+
+    def test_the_parts_of_a_definition(self) -> None:
+        # What a definition evaluates where it is, in a function: its
+        # decorators and defaults, the bases and keywords of a class, the first
+        # iterable of a comprehension, the value of an annotated assignment.
+        cases = (
+            # (label, code, line and name read there, qualified names)
+            ("a decorator of a function", "def g():\n    from functools import cache\n    @cache\n    def f(): pass\n", (3, "cache"), {"functools.cache"}),
+            ("a default of a function", "def g():\n    from functools import cache\n    def f(x=cache): pass\n", (3, "cache"), {"functools.cache"}),
+            ("a decorator of a class", "def g():\n    from dataclasses import dataclass\n    @dataclass\n    class A: pass\n", (3, "dataclass"), {"dataclasses.dataclass"}),
+            ("a keyword of a class", "def g():\n    from abc import ABCMeta\n    class A(metaclass=ABCMeta): pass\n", (3, "ABCMeta"), {"abc.ABCMeta"}),
+            ("a default of a lambda", "def g():\n    from re import match\n    return lambda x=match: x\n", (3, "match"), {RM}),
+            ("the first iterable of a comprehension", "def g():\n    from re import match\n    return [x for x in match]\n", (3, "match"), {RM}),
+            ("the value of an annotated assignment", "from re import match\ndef f(match):\n    x: int = match\n", (3, "match"), set()),
+        )  # fmt: skip
+        for label, code, (line, name), names in cases:
+            with self.subTest(label):
+                self.assertEqual(scoped(code, line, name), names)
+
+    def test_targets(self) -> None:
+        # A name that a function binds is not the import of the module.
+        cases = (
+            # (label, code, line and name bound there)
+            ("the target of an annotated assignment", "from re import match\ndef f():\n    match: int = 1\n", (3, "match")),
+            ("the name of a type statement", "from re import match\ndef f():\n    type match = int\n", (3, "match")),
+            ("the target of a comprehension", "from re import match\ndef f():\n    return [0 for match in ys]\n", (3, "match")),
+            ("the target of a second generator", "from re import match\ndef f():\n    return [0 for _ in ys for match in zs]\n", (3, "match")),
+        )  # fmt: skip
+        for label, code, (line, name) in cases:
+            with self.subTest(label):
+                self.assertEqual(scoped(code, line, name, ast.Store), set())
+
+    def test_a_lambda_in_an_inlined_comprehension(self) -> None:
+        # The targets of an inlined comprehension (PEP 709) are not the names
+        # of the scope it is in, for a lambda in it either.
+        cases = (
+            # (label, code, line and name read there)
+            ("at the level of the module", "from re import match\nxs = [(lambda: match) for match in ys]\n", (2, "match")),
+            ("in a function", "def f():\n    from re import match\n    return [(lambda: match) for match in ys]\n", (3, "match")),
+            ("the first of two targets", "from re import match, search\nxs = [(lambda: (match, search)) for match in ys for search in zs]\n", (2, "match")),
+            ("the second of two targets", "from re import match, search\nxs = [(lambda: (match, search)) for match in ys for search in zs]\n", (2, "search")),
+            ("a parameter of the lambda", "from re import match\nxs = [(lambda match: match) for match in ys]\n", (2, "match")),
+        )  # fmt: skip
+        for label, code, (line, name) in cases:
+            with self.subTest(label):
+                self.assertEqual(scoped(code, line, name), set())
+
+    def test_annotations_that_python_does_not_evaluate(self) -> None:
+        # Those of the variables of a function, and all of them under the
+        # future import: read as Python 3.14 would evaluate them without it.
+        future = "from __future__ import annotations\n"
+        cases = (
+            # (label, code, line and name read there, qualified names)
+            ("a variable of a function", "def f():\n    from re import match\n    x: match\n", (3, "match"), {RM}),
+            ("a variable of a function, of the function around", "def f():\n    from re import match\n    def g():\n        x: match\n", (4, "match"), {RM}),
+            ("a variable of a function, free in the function around", "def h():\n    from re import match\n    def f():\n        match\n        def g():\n            x: match\n", (6, "match"), {RM}),
+            ("a variable of a method, of the function around the class", "def f():\n    from re import match\n    class A:\n        def g(self):\n            x: match\n", (5, "match"), {RM}),
+            ("a variable of a method does not see the class", "from re import match\nclass A:\n    match = 1\n    def g(self):\n        x: match\n", (5, "match"), {RM}),
+            ("a variable of a function, global in the function around", "from re import match\ndef f():\n    match(1)\n    def g():\n        x: match\n", (5, "match"), {RM}),
+            ("a lambda in an annotation of a variable of a function", "from re import match\ndef f():\n    x: (lambda match: match)\n", (3, "match"), set()),
+            ("future: a class reads the names that it binds anywhere", f"{future}from re import match\nclass A:\n    y: match\n    match = 1\n", (4, "match"), set()),
+            ("future: a method reads the class", f"{future}from re import match\nclass A:\n    def f(self, y: match): pass\n    match = 1\n", (4, "match"), set()),
+            ("future: a generic method reads the class", f"{future}from re import match\nclass A:\n    def f[T](self, y: match): pass\n    match = 1\n", (4, "match"), set()),
+            ("future: a function", f"{future}from re import match\ndef f(x: match): pass\n", (3, "match"), {RM}),
+            ("future: a lambda hides its parameters", f"{future}from re import match\ndef f(x: (lambda match: match)): pass\n", (3, "match"), set()),
+            ("future: a lambda hides *args", f"{future}from re import match\ndef f(x: (lambda *match: match)): pass\n", (3, "match"), set()),
+            ("future: a lambda hides what it binds with :=", f"{future}from re import match\ndef f(x: (lambda: (match := 1) and match)): pass\n", (3, "match"), set()),
+            ("future: and with := in a comprehension in it", f"{future}from re import match\ndef f(x: (lambda: [(match := y) for y in ys] and match)): pass\n", (3, "match"), set()),
+            ("future: and with := in a default of a lambda in it", f"{future}from re import match\ndef f(x: (lambda: (lambda y=(match := 1): y) and match)): pass\n", (3, "match"), set()),
+            ("future: not what a lambda in it binds with :=", f"{future}from re import match\ndef f(x: (lambda: (lambda: (match := 1)) and match)): pass\n", (3, "match"), {RM}),
+            ("future: a lambda hides **kwargs", f"{future}from re import match\ndef f(x: (lambda **match: match)): pass\n", (3, "match"), set()),
+            ("future: a name that the class declares global", f"{future}from re import match\nclass A:\n    global match\n    match = 1\n    def f[T](self, y: match): pass\n", (6, "match"), {RM}),
+            ("future: a generic method, a name that the class declares global, in a function that imports it", f"{future}from os import sep as path\ndef g():\n    from os import path\n    class A:\n        global path\n        def f[T](self, y: path): pass\n", (7, "path"), {"os.sep"}),
+            ("future: a name that the class declares nonlocal", f"{future}def g():\n    from re import match\n    class A:\n        nonlocal match\n        match = 1\n        def f[T](self, y: match): pass\n", (7, "match"), {RM}),
+            ("future: a lambda does not see the class", f"{future}from re import match\nclass A:\n    match = 1\n    y: (lambda: match)\n", (5, "match"), {RM}),
+            ("future: a comprehension hides its targets", f"{future}from re import match\nclass A:\n    y: [match for match in ys]\n", (4, "match"), set()),
+        )  # fmt: skip
+        for label, code, (line, name), names in cases:
+            with self.subTest(label):
+                self.assertEqual(scoped(code, line, name), names)
+
+    def test_private_names(self) -> None:
+        # In a class, Python mangles a private name of an import, of what it
+        # imports, and of what reads it (Python Language Reference, 6.2.2.1).
+        cases = (
+            # (label, code, line and name read there, qualified names)
+            ("an inlined comprehension in a class", "class C:\n    from os import path as __p\n    xs = [__p for _ in ys]\n", (3, "__p"), set()),
+            ("the target of an inlined comprehension in a class", "import os as _C__p\nclass C:\n    xs = [__p for __p in ys]\n", (3, "__p"), set()),
+            # The scope of the type parameters of a generic class mangles only
+            # their names.
+            ("a type parameter of a generic class", "import os as __T\nclass C[__T](__T): pass\n", (2, "__T"), set()),
+            ("a base of a generic class", "from os import path as __b\nclass C[T](__b): pass\n", (2, "__b"), {OP}),
+            ("a keyword of a generic class in a class", "from os import path as __b\nclass D:\n    class C[T](k=__b): pass\n", (3, "__b"), {OP}),
+        )  # fmt: skip
+        for label, code, (line, name), names in cases:
+            with self.subTest(label):
+                self.assertEqual(scoped(code, line, name), names)
 
     @skipUnless(sys.version_info >= (3, 15), "unpacking in comprehensions: 3.15")
     def test_unpacking_in_a_dict_comprehension(self) -> None:
