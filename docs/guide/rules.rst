@@ -150,9 +150,10 @@ that quotes, comments and spacing stay as they are:
   generic class, those that it binds before them. An annotation that Python
   does not evaluate, of a variable in a function or under ``from __future__
   import annotations``, is read as if it were. ``__class__`` in a method is
-  the class, which no import binds. A private name of a class (``__x``) is
-  found in its scope as Python mangles it, and matched to the imports as it
-  is written.
+  the class, which no import binds. In a class, a private name (``__x``) is
+  mangled as Python mangles it (``_C__x``): in the names, in the imports
+  (``from spam import __f`` imports ``spam._C__f``) and in the attributes
+  (``spam.__f`` is ``spam._C__f``).
 - ``tukuroi.core.imports.add_import`` gives the name to use for a module or a
   name of it, and the edit that imports it when the file does not yet.
 - A fix that may leave an import unused names it in ``unused_imports``, by its

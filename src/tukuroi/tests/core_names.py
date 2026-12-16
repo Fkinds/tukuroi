@@ -318,6 +318,7 @@ class ScopedImportTableTest(TestCase):
             ("future: a name that the class declares nonlocal", f"{future}def g():\n    from re import match\n    class A:\n        nonlocal match\n        match = 1\n        def f[T](self, y: match): pass\n", (7, "match"), {RM}),
             ("future: a lambda does not see the class", f"{future}from re import match\nclass A:\n    match = 1\n    y: (lambda: match)\n", (5, "match"), {RM}),
             ("future: a comprehension hides its targets", f"{future}from re import match\nclass A:\n    y: [match for match in ys]\n", (4, "match"), set()),
+            ("future: a lambda mangles a private name", f"{future}import os as _C__x\nclass C:\n    y: (lambda: __x)\n", (4, "__x"), {"os"}),
         )  # fmt: skip
         for label, code, (line, name), names in cases:
             with self.subTest(label):
@@ -345,6 +346,15 @@ class ScopedImportTableTest(TestCase):
         # imports, and of what reads it (Python Language Reference, 6.2.2.1).
         cases = (
             # (label, code, line and name read there, qualified names)
+            ("a private import of the module, read in a class", "import os as __x\nclass C:\n    y = __x\n", (3, "__x"), set()),
+            ("a private import of the module, read in a method", "import os as __x\nclass C:\n    def m(self):\n        return __x\n", (4, "__x"), set()),
+            ("the mangled import of the module", "import os as _C__x\nclass C:\n    y = __x\n", (3, "__x"), {"os"}),
+            ("import of a private module", "class C:\n    import __spam\n    y = __spam\n", (3, "__spam"), {"_C__spam"}),
+            ("import of a private module, as", "class C:\n    import __a.b as __z\n    y = __z\n", (3, "__z"), {"__a.b"}),
+            ("from a private module", "class C:\n    from __spam import x\n    y = x\n", (3, "x"), {"_C__spam.x"}),
+            ("from a private module, relative", "class C:\n    from .__m import x\n    y = x\n", (3, "x"), {"._C__m.x"}),
+            ("from a dotted private module", "class C:\n    from __a.b import x\n    y = x\n", (3, "x"), {"__a.b.x"}),
+            ("a private name from a module", "class C:\n    from spam import __f\n    y = __f\n", (3, "__f"), {"spam._C__f"}),
             ("an inlined comprehension in a class", "class C:\n    from os import path as __p\n    xs = [__p for _ in ys]\n", (3, "__p"), set()),
             ("the target of an inlined comprehension in a class", "import os as _C__p\nclass C:\n    xs = [__p for __p in ys]\n", (3, "__p"), set()),
             # The scope of the type parameters of a generic class mangles only
@@ -352,10 +362,36 @@ class ScopedImportTableTest(TestCase):
             ("a type parameter of a generic class", "import os as __T\nclass C[__T](__T): pass\n", (2, "__T"), set()),
             ("a base of a generic class", "from os import path as __b\nclass C[T](__b): pass\n", (2, "__b"), {OP}),
             ("a keyword of a generic class in a class", "from os import path as __b\nclass D:\n    class C[T](k=__b): pass\n", (3, "__b"), {OP}),
+            ("a bound of a generic method", "from os import path as _D__b\nclass D:\n    def g[U: __b](self): pass\n", (3, "__b"), {OP}),
         )  # fmt: skip
         for label, code, (line, name), names in cases:
             with self.subTest(label):
                 self.assertEqual(scoped(code, line, name), names)
+
+    def test_private_attributes(self) -> None:
+        # spam.__f read in a class is spam._C__f.
+        cases = (
+            # (label, code, the qualified names of the attribute on line 3)
+            ("in a class", "import spam\nclass C:\n    y = spam.__f\n", {"spam._C__f"}),
+            ("of an attribute", "import spam\nclass C:\n    y = spam.a.__f\n", {"spam.a._C__f"}),
+            ("of an attribute of an attribute", "import spam\nclass C:\n    y = spam.a.b.__f\n", {"spam.a.b._C__f"}),
+            ("in a method", "import spam\nclass C:\n    def m(self): return spam.__f\n", {"spam._C__f"}),
+            ("a name of underscores around", "import spam\nclass C:\n    y = spam.__f__\n", {"spam.__f__"}),
+            ("out of a class", "import spam\ndef f():\n    return spam.__f\n", {"spam.__f"}),
+        )  # fmt: skip
+        for label, code, names in cases:
+            with self.subTest(label):
+                source = Source.from_text(code)
+                table = ImportTable.from_source(source)
+                node = max(
+                    (
+                        n
+                        for n in ast.walk(source.tree)
+                        if isinstance(n, ast.Attribute) and n.lineno == 3
+                    ),
+                    key=lambda n: n.end_col_offset or 0,
+                )
+                self.assertEqual(table.qualified_names(node), names)
 
     @skipUnless(sys.version_info >= (3, 15), "unpacking in comprehensions: 3.15")
     def test_unpacking_in_a_dict_comprehension(self) -> None:

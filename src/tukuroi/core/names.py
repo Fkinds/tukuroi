@@ -24,10 +24,12 @@ scope binds its name in all of it. A name imported more than once in a scope
 maps to each of the qualified names.
 
 In a class and in the scopes in it, comprehensions too, a private name (``__x``)
-is found in the table of its scope as Python mangles it (Python Language
-Reference, 6.2.2.1): ``_C__x``; the imports are still matched to it by the name
-as written. In the scope of the type parameters of a generic class, only the
-names of its type parameters are mangled.
+is mangled as Python mangles it (Python Language Reference, 6.2.2.1): ``_C__x``,
+in the names, the imports and the attributes. ``from spam import __f`` imports
+``spam._C__f``, ``import __spam`` and ``from __spam import x`` the module
+``_C__spam``, and ``spam.__f`` read in the class is ``spam._C__f``; a dotted name
+of a module is not mangled. In the scope of the type parameters of a generic
+class, only the names of its type parameters are mangled.
 
 In a class body, a name that the class binds is that of the module before the
 first binding of it in the class, as Python looks it up in the globals then
@@ -136,6 +138,10 @@ class ImportTable:
     _resolved: Mapping[int, frozenset[str]] = field(
         default=MappingProxyType({}), compare=False, repr=False
     )
+    # How each name read in a class mangles the attributes read through it.
+    _private: Mapping[int, _Private] = field(
+        default=MappingProxyType({}), compare=False, repr=False
+    )
 
     @classmethod
     def from_source(cls, source: Source) -> Self:
@@ -149,10 +155,15 @@ class ImportTable:
             return cls.from_tree(source.tree)
         scopes = _Scopes(top)
         scopes.walk(source.tree, _Where(top, top))
-        resolved = {
-            id(node): scopes.resolve(node, where) for node, where in scopes.uses
-        }
-        return cls(scopes.bindings(top), MappingProxyType(resolved))
+        resolved: dict[int, frozenset[str]] = {}
+        private: dict[int, _Private] = {}
+        for node, where in scopes.uses:
+            resolved[id(node)] = scopes.resolve(node, where)
+            if where.private is not None:
+                private[id(node)] = where.private
+        return cls(
+            scopes.bindings(top), MappingProxyType(resolved), MappingProxyType(private)
+        )
 
     @classmethod
     def from_tree(cls, tree: ast.Module) -> Self:
@@ -181,26 +192,52 @@ class ImportTable:
             return self.bindings.get(node.id, _EMPTY)
         if isinstance(node, ast.Attribute):
             bases = self.qualified_names(node.value)
-            return frozenset(f"{base}.{node.attr}" for base in bases)
+            if not bases:
+                return _EMPTY
+            attribute = self._attribute(node)
+            return frozenset(f"{base}.{attribute}" for base in bases)
         return _EMPTY
+
+    def _attribute(self, node: ast.Attribute) -> str:
+        """
+        The name of the attribute of ``node``, mangled as the name it is read
+        through. In a bound or a default of a type parameter of a generic class,
+        that is by the type parameters before it, as symtable mangles the names
+        there; Python mangles the attributes there by all of them.
+        """
+        root = node.value
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        private = self._private.get(id(root))
+        return node.attr if private is None else private.mangle(node.attr)
 
 
 def bound(node: ast.Import | ast.ImportFrom) -> Iterator[tuple[str, str]]:
     """The names that ``node`` binds, with their qualified names."""
+    return _bound_in(node, None)
+
+
+def _bound_in(
+    node: ast.Import | ast.ImportFrom, private: _Private | None
+) -> Iterator[tuple[str, str]]:
+    """The names that ``node`` binds, mangled by ``private``, with their qualified names."""
     if isinstance(node, ast.Import):
         for alias in node.names:
+            module = _mangle(private, alias.name)
             if alias.asname:
-                yield alias.asname, alias.name
+                yield _mangle(private, alias.asname), module
             else:
-                # "import a.b.c" binds "a".
+                # "import a.b.c" binds "a", the package: unlike "import __a",
+                # "import __a.b" imports __a, though it binds _C__a.
                 top = alias.name.partition(".")[0]
-                yield top, top
+                yield _mangle(private, top), module if top == alias.name else top
         return
     dots = "." * node.level
-    module = f"{dots}{node.module}." if node.module else dots
+    module = f"{dots}{_mangle(private, node.module)}." if node.module else dots
     for alias in node.names:
         if alias.name != "*":
-            yield alias.asname or alias.name, module + alias.name
+            name = _mangle(private, alias.name)
+            yield _mangle(private, alias.asname or alias.name), module + name
 
 
 def _mangle(private: _Private | None, name: str) -> str:
@@ -321,9 +358,8 @@ class _Scopes:
 
     def _import(self, node: ast.Import | ast.ImportFrom, where: _Where) -> None:
         table = where.table
-        for name, qualified in bound(node):
-            # Matched by the name as written: symtable has it mangled.
-            owner = self._owner(_mangle(where.private, name), table)
+        for name, qualified in _bound_in(node, where.private):
+            owner = self._owner(name, table)
             if isinstance(owner, _Cell):
                 self.cells[owner.table.get_id()][name].add(qualified)
             elif owner is self.top and table is not self.top:
@@ -551,22 +587,22 @@ class _Scopes:
         table = where.table
         symbol = _lookup(table, key)
         if symbol is not None and symbol.is_declared_global():
-            return self._of(self.top, name.id)
+            return self._of(self.top, key)
         seen = self._seen(name, key, where)
         if seen is not None and (symbol is None or not symbol.is_local()):
-            return self._of(seen, name.id)
+            return self._of(seen, key)
         if symbol is None:
-            return self._of(self._unrecorded(key, table), name.id)
+            return self._of(self._unrecorded(key, table), key)
         if self._unbound(name, key, table, symbol, where):
-            return self._of(self.top, name.id)
+            return self._of(self.top, key)
         if symbol.is_free():
             if key in where.closed:
                 return _EMPTY
-            return self._of(self._binder(symbol.get_name(), table), name.id)
+            return self._of(self._binder(symbol.get_name(), table), key)
         if symbol.is_local():
-            return self._of(table, name.id)
+            return self._of(table, key)
         # Left: a global that the scope does not declare.
-        return self._of(self.top, name.id)
+        return self._of(self.top, key)
 
     def _seen(
         self, name: ast.Name, key: str, where: _Where
