@@ -155,7 +155,9 @@ that quotes, comments and spacing stay as they are:
   (``from spam import __f`` imports ``spam._C__f``) and in the attributes
   (``spam.__f`` is ``spam._C__f``).
 - ``tukuroi.core.imports.add_import`` gives the name to use for a module or a
-  name of it, and the edit that imports it when the file does not yet.
+  name of it, and the edit that imports it when the file does not yet. It
+  gives ``None`` when the name is bound to something else, in the module or
+  by an import under ``global`` in a function.
 - A fix that may leave an import unused names it in ``unused_imports``, by its
   qualified name, such as ``"typing.NamedTuple"``. After all the fixes,
   tukuroi takes out its imports that no code reads any more: ``from typing

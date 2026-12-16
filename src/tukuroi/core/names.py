@@ -142,6 +142,9 @@ class ImportTable:
     _private: Mapping[int, _Private] = field(
         default=MappingProxyType({}), compare=False, repr=False
     )
+    # The imports of a name that the module has only once a function runs
+    # (under global): add_import imports nothing else as the name.
+    _deferred: _Names = field(default=MappingProxyType({}), compare=False, repr=False)
 
     @classmethod
     def from_source(cls, source: Source) -> Self:
@@ -162,7 +165,10 @@ class ImportTable:
             if where.private is not None:
                 private[id(node)] = where.private
         return cls(
-            scopes.bindings(top), MappingProxyType(resolved), MappingProxyType(private)
+            scopes.bindings(top),
+            MappingProxyType(resolved),
+            MappingProxyType(private),
+            _frozen(scopes.deferred),
         )
 
     @classmethod
