@@ -323,6 +323,23 @@ class ScopedImportTableTest(TestCase):
             with self.subTest(label):
                 self.assertEqual(scoped(code, line, name), names)
 
+    def test_what_a_class_gives_its_functions(self) -> None:
+        # __class__ is the class, not a name of its namespace: no import binds
+        # it, but one under nonlocal __class__ in a function of the class.
+        cases = (
+            # (label, code, line and name read there, qualified names)
+            ("__class__ in a method", "class A:\n    def m(self):\n        return __class__\n", (3, "__class__"), set()),
+            ("super()", "class A:\n    def m(self):\n        return super().m()\n", (3, "super"), set()),
+            ("__classdict__ in a method", "class A:\n    def m(self):\n        return __classdict__\n", (3, "__classdict__"), set()),
+            ("__conditional_annotations__ in a method", "class A:\n    def m(self):\n        return __conditional_annotations__\n", (3, "__conditional_annotations__"), set()),
+            ("__class__ that the class binds", "from os import path as __class__\nclass A:\n    __class__ = 1\n    def m(self):\n        return __class__\n", (5, "__class__"), set()),
+            ("an import under nonlocal __class__", "class A:\n    def m(self):\n        nonlocal __class__\n        import posixpath as __class__\n    def n(self):\n        return __class__\n", (6, "__class__"), {"posixpath"}),
+            ("an import of __class__ in a function between", "class A:\n    def m(self):\n        from os import path as __class__\n        def g():\n            return __class__\n", (5, "__class__"), {OP}),
+        )  # fmt: skip
+        for label, code, (line, name), names in cases:
+            with self.subTest(label):
+                self.assertEqual(scoped(code, line, name), names)
+
     def test_private_names(self) -> None:
         # In a class, Python mangles a private name of an import, of what it
         # imports, and of what reads it (Python Language Reference, 6.2.2.1).

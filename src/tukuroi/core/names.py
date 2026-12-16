@@ -13,7 +13,11 @@ parameter, an assignment or a ``global`` statement decides what a name of a
 function is, as Python does. An import of a name that a ``global`` or a
 ``nonlocal`` statement declares binds it in the scope that the statement names;
 one under ``global`` in a function or a class is not one of the ``bindings`` of
-the module, which the module has only once that scope runs. The targets of a comprehension hide the names they bind. Within the scope of a
+the module, which the module has only once that scope runs. A class gives the
+functions in it ``__class__`` (and ``__classdict__`` and
+``__conditional_annotations__``): a function reads it as the class, which no
+import binds, but one under ``nonlocal __class__`` in a function of the class.
+The targets of a comprehension hide the names they bind. Within the scope of a
 module or of a function, the order of the imports and the uses, and a name
 assigned again after its import, are not followed: an import anywhere in the
 scope binds its name in all of it. A name imported more than once in a scope
@@ -75,6 +79,9 @@ if TYPE_CHECKING:
 _EMPTY: frozenset[str] = frozenset()
 _TYPE = symtable.SymbolTableType
 _CLASS = _TYPE.CLASS
+# What a class gives the functions in it, outside its namespace: a method reads
+# __class__ as a free variable (Python Data Model, "Creating the class object").
+_CELLS = frozenset({"__class__", "__classdict__", "__conditional_annotations__"})
 type _Kind = Literal[
     "class",
     "function",
@@ -212,6 +219,16 @@ def _lookup(table: symtable.SymbolTable, name: str) -> symtable.Symbol | None:
 
 
 @dataclass(frozen=True, slots=True)
+class _Cell:
+    """What the class of ``table`` gives the functions in it as ``__class__``."""
+
+    table: symtable.SymbolTable
+
+
+type _Scope = symtable.SymbolTable | _Cell
+
+
+@dataclass(frozen=True, slots=True)
 class _Where:
     """
     Where a node is evaluated: the table that it reads its names in, and the
@@ -247,6 +264,10 @@ class _Scopes:
     def __init__(self, top: symtable.SymbolTable) -> None:
         self.top = top
         self.imports: defaultdict[int, defaultdict[str, set[str]]] = defaultdict(
+            lambda: defaultdict(set)
+        )
+        # The imports under nonlocal of what a class gives its functions.
+        self.cells: defaultdict[int, defaultdict[str, set[str]]] = defaultdict(
             lambda: defaultdict(set)
         )
         self.parents: dict[int, symtable.SymbolTable] = {}
@@ -303,7 +324,9 @@ class _Scopes:
         for name, qualified in bound(node):
             # Matched by the name as written: symtable has it mangled.
             owner = self._owner(_mangle(where.private, name), table)
-            if owner is self.top and table is not self.top:
+            if isinstance(owner, _Cell):
+                self.cells[owner.table.get_id()][name].add(qualified)
+            elif owner is self.top and table is not self.top:
                 self.deferred[name].add(qualified)
             else:
                 self.imports[owner.get_id()][name].add(qualified)
@@ -592,9 +615,7 @@ class _Scopes:
         # code, the common case, would get the module's names too.
         return not where.unevaluated and (name.lineno, name.col_offset) < bound
 
-    def _unrecorded(
-        self, key: str, table: symtable.SymbolTable
-    ) -> symtable.SymbolTable:
+    def _unrecorded(self, key: str, table: symtable.SymbolTable) -> _Scope:
         """
         The scope of a name that symtable has not recorded in ``table``, in an
         annotation that Python does not evaluate: the first function around
@@ -610,7 +631,7 @@ class _Scopes:
             parent = self.parents.get(parent.get_id())
         return self.top
 
-    def _owner(self, name: str, table: symtable.SymbolTable) -> symtable.SymbolTable:
+    def _owner(self, name: str, table: symtable.SymbolTable) -> _Scope:
         """
         Where an import of ``name`` in ``table`` binds it: in the module under
         ``global``, in what binds it around under ``nonlocal``, or in ``table``.
@@ -622,21 +643,27 @@ class _Scopes:
             return self._binder(symbol.get_name(), table)
         return table
 
-    def _binder(self, name: str, table: symtable.SymbolTable) -> symtable.SymbolTable:
+    def _binder(self, name: str, table: symtable.SymbolTable) -> _Scope:
         """
         What binds a free variable of ``table``, by its name in symtable
         (mangled where it is read): the first function around that binds it.
         symtable passes it through the scopes between, as a free variable of
-        each; a class binds no name for the functions in it.
+        each. A class binds no name for the functions in it, but what it
+        gives them, such as ``__class__``.
         """
         parent = self.parents.get(table.get_id())
         while parent is not None:
-            if parent.get_type() != _CLASS and parent.lookup(name).is_local():
+            if parent.get_type() == _CLASS:
+                if name in _CELLS:
+                    return _Cell(parent)
+            elif parent.lookup(name).is_local():
                 return parent
             parent = self.parents.get(parent.get_id())
         raise AssertionError(f"a function around a free variable binds it: {name}")
 
-    def _of(self, scope: symtable.SymbolTable, name: str) -> frozenset[str]:
+    def _of(self, scope: _Scope, name: str) -> frozenset[str]:
+        if isinstance(scope, _Cell):
+            return frozenset(self.cells[scope.table.get_id()].get(name, ()))
         found = self.imports[scope.get_id()].get(name, set())
         if scope is self.top:
             found = found | self.deferred.get(name, set())
