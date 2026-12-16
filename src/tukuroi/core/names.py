@@ -60,7 +60,11 @@ any annotation under ``from __future__ import annotations``, is read as if
 Python evaluated it where it is written, as 3.14 does without the future
 import: in a class, with the names that the class binds anywhere in its body. A
 lambda in it still hides its parameters and the names that it binds with
-``:=``, a comprehension its targets, and neither sees the names of a class.
+``:=``, a comprehension its targets, and neither sees the names of a class. A
+comprehension or a lambda in it that reads a target of a comprehension in it
+reads the name around: evaluated there, Python would read a local of the scope
+that symtable makes of the target (PEP 709), and fail where a function around
+binds the name.
 
 A text that ``symtable`` does not take, though :mod:`ast` parses it (such as
 ``nonlocal`` at the level of the module), gets one table for the whole module:
@@ -338,6 +342,8 @@ class _Scopes:
         self.deferred: defaultdict[str, set[str]] = defaultdict(set)
         # Where each class body first binds each name, by the table of the class.
         self.bound_at: dict[int, dict[str, tuple[int, int]]] = {}
+        # The targets of each comprehension that has a table.
+        self.targets: dict[int, frozenset[str]] = {}
         # The scope of the annotations of the variables of each scope: one
         # for all of them.
         self._annotations: dict[int, symtable.SymbolTable | None] = {}
@@ -517,18 +523,14 @@ class _Scopes:
         first, *rest = node.generators
         self.walk(first.iter, where)
         table = self._child(where.scopes, name, node.lineno, "comprehension")
+        targets = _targets(node, where.private)
         if table is None:
             # Inlined (PEP 709), or without a table: its targets hide the
             # names of the scope, and it has the children of its tables.
-            targets = frozenset(
-                _mangle(where.private, n.id)
-                for generator in node.generators
-                for n in ast.walk(generator.target)
-                if isinstance(n, ast.Name)
-            )
             hidden = where.hidden | targets
             inside = self._out_of_class(replace(where, hidden=hidden))
         else:
+            self.targets[table.get_id()] = targets
             inside = self._inside(table, where)
         self.walk(first.target, inside)
         self._each(first.ifs, inside)
@@ -617,6 +619,12 @@ class _Scopes:
             return self._of(seen, key)
         if symbol is None:
             return self._of(self._unrecorded(key, table), key)
+        if symbol.is_local() and self._copied(key, table, symbol):
+            # Read in a class, but for its comprehensions: by an annotation
+            # that Python does not evaluate, as from a scope that sees the class.
+            if table.get_type() == _CLASS:
+                return self._of(self.top, key)
+            return self._of(self._comprehended(key, table), key)
         if self._unbound(name, key, table, symbol, where):
             return self._of(self.top, key)
         if symbol.is_free():
@@ -635,14 +643,17 @@ class _Scopes:
         Where ``name`` is read in an annotation scope that sees a class (Python
         Language Reference, 4.2.3): in the class, where it binds the name, not
         as global or nonlocal, and before ``name`` if the scope runs where it is
-        written; in the module, where the class declares it global.
+        written; in the module, where the class declares it global, or has it
+        only as a copy (``_copied``), which its namespace never gets.
         """
         if where.sees is None:
             return None
         symbol = _lookup(where.sees, key)
         if symbol is None or symbol.is_nonlocal():
             return None
-        if symbol.is_declared_global():
+        if symbol.is_declared_global() or (
+            symbol.is_local() and self._copied(key, where.sees, symbol)
+        ):
             return self.top
         bound = self.bound_at[where.sees.get_id()].get(key)
         if bound is None:
@@ -678,18 +689,71 @@ class _Scopes:
     def _unrecorded(self, key: str, table: symtable.SymbolTable) -> _Scope:
         """
         The scope of a name that symtable has not recorded in ``table``, in an
-        annotation that Python does not evaluate: the first function around
-        that has it, as Python would find it there, or the module.
+        annotation that Python does not evaluate, as Python would find it from
+        a scope of its own in ``table``: what binds it from ``table`` out, but
+        through the cell of a function between that has it as a copy
+        (``_copied``), or the module.
         """
-        parent = self.parents.get(table.get_id())
-        while parent is not None:
-            symbol = _lookup(parent, key)
-            if parent.get_type() != _CLASS and symbol is not None:
-                if symbol.is_free():
-                    return self._binder(symbol.get_name(), parent)
-                return parent if symbol.is_local() else self.top
-            parent = self.parents.get(parent.get_id())
-        return self.top
+        copy, binder = self._around(key, table)
+        if binder is None:
+            return self.top
+        return binder if copy is None else copy
+
+    def _comprehended(self, key: str, table: symtable.SymbolTable) -> _Scope:
+        """
+        The scope of a name read in a comprehension inlined in ``table`` (PEP
+        709), that another one binds: symtable copies it to ``table`` as a name
+        of ``table``, but Python reads it as from a scope of its own, which
+        does not see such copies. Where a function around binds it, Python
+        reads it in ``table`` all the same: in a cell that only an import under
+        nonlocal in a function in ``table`` binds, else as a local that nothing
+        binds, and fails. In a class, the comprehensions are read in the scope
+        around it.
+        """
+        _, binder = self._around(key, self.parents.get(table.get_id()))
+        return self.top if binder is None else table
+
+    def _around(
+        self, key: str, table: symtable.SymbolTable | None
+    ) -> tuple[symtable.SymbolTable | None, _Scope | None]:
+        """
+        For a name read in a scope in ``table``, that has it at most as a copy,
+        from ``table`` out: the first function that has it as a copy, and what
+        binds it, or ``None`` for the module. A class binds only what it gives
+        the scopes in it, such as ``__class__``.
+        """
+        copy = None
+        while table is not None and table is not self.top:
+            symbol = _lookup(table, key)
+            if table.get_type() == _CLASS:
+                if key in _CELLS:
+                    return copy, _Cell(table)
+            elif symbol is None:
+                pass
+            elif symbol.is_local():
+                # Only a copy of a name that a target binds is local: one of a
+                # name read in a target is free or global, and passes it on.
+                if not self._copied(key, table, symbol):
+                    return copy, table
+                copy = copy or table
+            elif symbol.is_free():
+                return copy, self._binder(symbol.get_name(), table)
+            # A scope that sees a class has a name global where the class has
+            # it global or binds it, yet the functions around still bind it for
+            # the scopes in it: only a function declares it global for them.
+            elif symbol.is_declared_global() and table.get_type() == _TYPE.FUNCTION:
+                return None, None
+            table = self.parents.get(table.get_id())
+        return None, None
+
+    def _copied(
+        self, key: str, table: symtable.SymbolTable, symbol: symtable.Symbol
+    ) -> bool:
+        """
+        Whether symtable has copied ``symbol`` to ``table`` from a comprehension
+        inlined in it (PEP 709): a name in its targets, bound or read there.
+        """
+        return symbol.is_comp_iter() and key not in self.targets.get(table.get_id(), ())
 
     def _owner(self, name: str, table: symtable.SymbolTable) -> _Scope:
         """
@@ -863,6 +927,19 @@ def _assigned(node: ast.expr) -> Iterator[str]:
             nodes.extend(_defaults(child.args))
         else:
             nodes.extend(ast.iter_child_nodes(child))
+
+
+def _targets(
+    node: ast.GeneratorExp | ast.ListComp | ast.SetComp | ast.DictComp,
+    private: _Private | None,
+) -> frozenset[str]:
+    """The names in the targets of the comprehension ``node``, mangled by ``private``."""
+    return frozenset(
+        _mangle(private, n.id)
+        for generator in node.generators
+        for n in ast.walk(generator.target)
+        if isinstance(n, ast.Name)
+    )
 
 
 def _bounds(parameter: ast.type_param) -> tuple[str, list[ast.expr]]:

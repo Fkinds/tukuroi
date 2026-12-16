@@ -274,6 +274,26 @@ class ScopedImportTableTest(TestCase):
             with self.subTest(label):
                 self.assertEqual(scoped(code, line, name, ast.Store), set())
 
+    def test_an_annotation_in_a_function_with_a_copy_around(self) -> None:
+        # The copy of a target of an inlined comprehension in a function around
+        # does not bind the name for the annotation, but becomes a cell that it
+        # reads where a function further around binds the name.
+        cases = (
+            # (label, code, line and name read there, qualified names)
+            ("of a function", "from os import path\ndef g(ps):\n    a = [path for path in ps]\n    def f():\n        def h(x: path): pass\n", (5, "path"), {"os.path"}),
+            ("of a function, future", "from __future__ import annotations\nfrom os import path\ndef g(ps):\n    a = [path for path in ps]\n    def f():\n        def h(x: path): pass\n", (6, "path"), {"os.path"}),
+            ("of a variable", "from os import path\ndef g(ps):\n    a = [path for path in ps]\n    def f():\n        x: path\n", (5, "path"), {"os.path"}),
+            # A name read in a target is no local of the function: Python
+            # passes it by.
+            ("read in a target of a function between", "def g():\n    import os as path\n    def f(ys):\n        a = [0 for path.x in ys]\n        def h():\n            x: path\n", (6, "path"), {"os"}),
+            ("read in a target of a function between, future", "from __future__ import annotations\ndef g():\n    import os as path\n    def f(ys):\n        a = [0 for path.x in ys]\n        def h():\n            def k(y: path): pass\n", (7, "path"), {"os"}),
+            # Python reads the cell of the copy, which nothing binds, and fails.
+            ("a function around binds it", "from __future__ import annotations\ndef k():\n    from os import path\n    def g(ps):\n        a = [path for path in ps]\n        def f():\n            def h(x: path): pass\n", (7, "path"), set()),
+        )  # fmt: skip
+        for label, code, (line, name), names in cases:
+            with self.subTest(label):
+                self.assertEqual(scoped(code, line, name), names)
+
     def test_a_lambda_in_an_inlined_comprehension(self) -> None:
         # The targets of an inlined comprehension (PEP 709) are not the names
         # of the scope it is in, for a lambda in it either.
@@ -289,6 +309,43 @@ class ScopedImportTableTest(TestCase):
             with self.subTest(label):
                 self.assertEqual(scoped(code, line, name), set())
 
+    def test_a_target_of_another_inlined_comprehension(self) -> None:
+        # symtable copies the targets of an inlined comprehension (PEP 709) to
+        # the scope around it, but another one reads the name from a scope of
+        # its own, as Python does.
+        path = {"os.path"}
+        cases = (
+            # (label, code, line and name read there, qualified names)
+            ("in a function", "from os import path\ndef f(ps, fs):\n    a = [path for path in ps]\n    return [path for x in fs]\n", (4, "path"), path),
+            ("in the annotations of the module", "from os import path\nx: [0 for path in ps]\ny: [path for _ in fs]\n", (3, "path"), path),
+            ("in a type statement", "from os import path\ntype X = ([0 for path in ps], [path for _ in fs])\n", (2, "path"), path),
+            ("in a class", "from os import path\nclass A:\n    a = [path for path in ps]\n    b = [path for x in fs]\n", (4, "path"), path),
+            ("in a class in a function that imports it", "def g():\n    from os import path\n    class A:\n        a = [path for path in ps]\n        b = [path for x in fs]\n", (5, "path"), path),
+            ("in a method of a class that binds it", "from os import path\ndef g():\n    class A:\n        path = 1\n        def f(self, ps, fs):\n            a = [path for path in ps]\n            return [path for x in fs]\n", (7, "path"), path),
+            ("at the level of the module, which has it nowhere else", "a = [path for path in ps]\nb = [path for x in fs]\n", (2, "path"), set()),
+            ("in a method of a class", "from os import path\nclass A:\n    def f(self, ps, fs):\n        a = [path for path in ps]\n        return [path for x in fs]\n", (5, "path"), path),
+            ("in a function in one that reads it", "from os import path\ndef g(ps, fs):\n    r = path\n    def f():\n        a = [path for path in ps]\n        return [path for x in fs]\n", (6, "path"), path),
+            ("in a function in one that declares it global", "from os import path\ndef g():\n    global path\n    def f(ps, fs):\n        a = [path for path in ps]\n        return [path for x in fs]\n", (6, "path"), path),
+            ("in a function in one that declares it global, in one that imports it", "from os import path\ndef h():\n    import sys as path\n    def g():\n        global path\n        def f(ps, fs):\n            a = [path for path in ps]\n            return [path for x in fs]\n", (8, "path"), path),
+            ("in a generator expression", "from os import path\nxs = (([0 for path in ps], [path for x in fs]) for _ in zs)\n", (2, "path"), path),
+            ("in a function in one that has it from a comprehension only", "from os import path\ndef g(ps):\n    a = [path for path in ps]\n    def f(qs, fs):\n        b = [path for path in qs]\n        return [path for x in fs]\n", (6, "path"), path),
+            ("read in a target, in a function in one that imports it", "def g():\n    import os as path\n    def f(ys, zs):\n        a = [0 for path.x in ys]\n        return [path for _ in zs]\n", (5, "path"), {"os"}),
+            ("read in a target of a generator expression, in a function", "def g(ys):\n    import os as path\n    return (0 for path.x in ys)\n", (3, "path"), {"os"}),
+            ("bound under nonlocal by a function in the function", "def h():\n    from os import path\n    def g(ps, fs):\n        a = [path for path in ps]\n        def f():\n            nonlocal path\n            import sys as path\n        return [path for x in fs]\n", (8, "path"), {"sys"}),
+            ("a target of the generator expression itself", "from os import path\nxs = ([path for x in fs] for path in zs)\n", (2, "path"), set()),
+            # Python reads it as a local of the function, and fails.
+            ("in a function in one that imports it", "def g():\n    from os import path\n    def f(ps, fs):\n        a = [path for path in ps]\n        return [path for x in fs]\n", (5, "path"), set()),
+            ("in a method of a class in a function that imports it", "from os import sep as path\ndef g():\n    from os import path\n    class A:\n        def f(self, ps, fs):\n            a = [path for path in ps]\n            return [path for x in fs]\n", (7, "path"), set()),
+            ("in a lambda in a generator expression that binds it", "from os import path\nxs = ((lambda: ([0 for path in ps], [path for x in fs]))() for path in zs)\n", (2, "path"), set()),
+            ("in a lambda in an annotation of a class in a function that imports it", "from os import path\ndef h():\n    import sys as path\n    class A:\n        path = 1\n        y: (path, lambda ps, fs: ([0 for path in ps], [path for _ in fs]))\n", (6, "path"), set()),
+            ("in a lambda in an annotation of a class that declares it global, in a function that imports it", "from os import sep as path\ndef h():\n    from os import path\n    class A:\n        global path\n        y: (path, lambda ps, fs: ([0 for path in ps], [path for _ in fs]))\n", (6, "path"), set()),
+            ("__class__ in a method", "from os import path as __class__\nclass A:\n    def f(self, ps, fs):\n        a = [0 for __class__ in ps]\n        return [__class__ for x in fs]\n", (5, "__class__"), set()),
+            ("in a function in one that has it free", "def h():\n    from os import path\n    def g():\n        path\n        def f(ps, fs):\n            a = [path for path in ps]\n            return [path for x in fs]\n", (7, "path"), set()),
+        )  # fmt: skip
+        for label, code, (line, name), names in cases:
+            with self.subTest(label):
+                self.assertEqual(scoped(code, line, name), names)
+
     def test_annotations_that_python_does_not_evaluate(self) -> None:
         # Those of the variables of a function, and all of them under the
         # future import: read as Python 3.14 would evaluate them without it.
@@ -301,6 +358,7 @@ class ScopedImportTableTest(TestCase):
             ("a variable of a method, of the function around the class", "def f():\n    from re import match\n    class A:\n        def g(self):\n            x: match\n", (5, "match"), {RM}),
             ("a variable of a method does not see the class", "from re import match\nclass A:\n    match = 1\n    def g(self):\n        x: match\n", (5, "match"), {RM}),
             ("a variable of a function, global in the function around", "from re import match\ndef f():\n    match(1)\n    def g():\n        x: match\n", (5, "match"), {RM}),
+            ("a variable of a method of a generic class in a class that declares it global", "from os import sep as path\ndef h():\n    from os import path\n    class A:\n        global path\n        class B[T](*((path,) and ())):\n            def f(self):\n                x: path\n", (8, "path"), {OP}),
             ("a lambda in an annotation of a variable of a function", "from re import match\ndef f():\n    x: (lambda match: match)\n", (3, "match"), set()),
             ("future: a class reads the names that it binds anywhere", f"{future}from re import match\nclass A:\n    y: match\n    match = 1\n", (4, "match"), set()),
             ("future: a method reads the class", f"{future}from re import match\nclass A:\n    def f(self, y: match): pass\n    match = 1\n", (4, "match"), set()),
@@ -315,6 +373,11 @@ class ScopedImportTableTest(TestCase):
             ("future: a lambda hides **kwargs", f"{future}from re import match\ndef f(x: (lambda **match: match)): pass\n", (3, "match"), set()),
             ("future: a name that the class declares global", f"{future}from re import match\nclass A:\n    global match\n    match = 1\n    def f[T](self, y: match): pass\n", (6, "match"), {RM}),
             ("future: a generic method, a name that the class declares global, in a function that imports it", f"{future}from os import sep as path\ndef g():\n    from os import path\n    class A:\n        global path\n        def f[T](self, y: path): pass\n", (7, "path"), {"os.sep"}),
+            ("future: a name that the class has only as a copy, in a function that imports it", f"{future}from os import sep as path\ndef g():\n    from os import path\n    class A:\n        a = [0 for path in ()]\n        y: path\n", (7, "path"), {"os.sep"}),
+            ("future: a method, a name that the class has only as a copy", f"{future}from os import sep as path\ndef g():\n    from os import path\n    class A:\n        a = [0 for path in ()]\n        def f(self, y: path): pass\n", (7, "path"), {"os.sep"}),
+            ("future: a generic method, a name that the class has only as a copy", f"{future}from os import sep as path\ndef g():\n    from os import path\n    class A:\n        a = [0 for path in ()]\n        def f[T](self, y: path): pass\n", (7, "path"), {"os.sep"}),
+            ("future: a name that the class reads in a target", f"{future}from os import sep as path\ndef g():\n    from os import path\n    class A:\n        a = [0 for path.x in ()]\n        y: path\n", (7, "path"), {"os.path"}),
+            ("future: a generic method, a name that the class reads in a target", f"{future}from os import sep as path\ndef g():\n    from os import path\n    class A:\n        a = [0 for path.x in ()]\n        def f[T](self, y: path): pass\n", (7, "path"), {"os.path"}),
             ("future: a name that the class declares nonlocal", f"{future}def g():\n    from re import match\n    class A:\n        nonlocal match\n        match = 1\n        def f[T](self, y: match): pass\n", (7, "match"), {RM}),
             ("future: a lambda does not see the class", f"{future}from re import match\nclass A:\n    match = 1\n    y: (lambda: match)\n", (5, "match"), {RM}),
             ("future: a comprehension hides its targets", f"{future}from re import match\nclass A:\n    y: [match for match in ys]\n", (4, "match"), set()),
@@ -334,6 +397,9 @@ class ScopedImportTableTest(TestCase):
             ("__classdict__ in a method", "class A:\n    def m(self):\n        return __classdict__\n", (3, "__classdict__"), set()),
             ("__conditional_annotations__ in a method", "class A:\n    def m(self):\n        return __conditional_annotations__\n", (3, "__conditional_annotations__"), set()),
             ("__class__ that the class binds", "from os import path as __class__\nclass A:\n    __class__ = 1\n    def m(self):\n        return __class__\n", (5, "__class__"), set()),
+            ("__class__ in an annotation of a variable of a method", "from os import path as __class__\nclass A:\n    def f(self):\n        x: __class__\n", (4, "__class__"), set()),
+            ("__class__ in an annotation of the class, future", "from __future__ import annotations\nfrom os import path as __class__\nclass A:\n    y: __class__\n", (4, "__class__"), set()),
+            ("__class__ in an annotation of a method, future", "from __future__ import annotations\nfrom os import path as __class__\nclass A:\n    def m(self, z: __class__): pass\n", (4, "__class__"), set()),
             ("an import under nonlocal __class__", "class A:\n    def m(self):\n        nonlocal __class__\n        import posixpath as __class__\n    def n(self):\n        return __class__\n", (6, "__class__"), {"posixpath"}),
             ("an import of __class__ in a function between", "class A:\n    def m(self):\n        from os import path as __class__\n        def g():\n            return __class__\n", (5, "__class__"), {OP}),
         )  # fmt: skip
