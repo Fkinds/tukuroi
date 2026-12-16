@@ -64,7 +64,8 @@ lambda in it still hides its parameters and the names that it binds with
 
 A text that ``symtable`` does not take, though :mod:`ast` parses it (such as
 ``nonlocal`` at the level of the module), gets one table for the whole module:
-an import anywhere binds its name everywhere.
+an import anywhere binds its name everywhere, though the ``bindings`` of the
+module are only the imports at its level.
 """
 
 import ast
@@ -142,9 +143,12 @@ class ImportTable:
     _private: Mapping[int, _Private] = field(
         default=MappingProxyType({}), compare=False, repr=False
     )
-    # The imports of a name that the module has only once a function runs
-    # (under global): add_import imports nothing else as the name.
+    # The imports of a name that the module has only once what imports it under
+    # global runs, or, without the scopes, those of the functions and the
+    # classes: add_import neither imports nor uses another thing as the name.
     _deferred: _Names = field(default=MappingProxyType({}), compare=False, repr=False)
+    # Without the scopes: the imports of the whole module, for each name.
+    _everywhere: _Names | None = field(default=None, compare=False, repr=False)
 
     @classmethod
     def from_source(cls, source: Source) -> Self:
@@ -175,14 +179,27 @@ class ImportTable:
     def from_tree(cls, tree: ast.Module) -> Self:
         """
         One table for the whole module of ``tree``, without its scopes: an
-        import anywhere binds its name everywhere.
+        import anywhere binds its name everywhere. The ``bindings`` are those
+        of the module scope, out of the functions and the classes.
         """
-        found: defaultdict[str, set[str]] = defaultdict(set)
-        for node in ast.walk(tree):
+        module: defaultdict[str, set[str]] = defaultdict(set)
+        nested: defaultdict[str, set[str]] = defaultdict(set)
+        everywhere: defaultdict[str, set[str]] = defaultdict(set)
+        todo: list[tuple[ast.AST, bool]] = [(tree, False)]
+        while todo:
+            node, inside = todo.pop()
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 for name, qualified in bound(node):
-                    found[name].add(qualified)
-        return cls(_frozen(found))
+                    (nested if inside else module)[name].add(qualified)
+                    everywhere[name].add(qualified)
+                continue
+            inside = inside or isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            )
+            todo.extend((child, inside) for child in ast.iter_child_nodes(node))
+        return cls(
+            _frozen(module), _deferred=_frozen(nested), _everywhere=_frozen(everywhere)
+        )
 
     def qualified_names(self, node: ast.expr) -> frozenset[str]:
         """
@@ -195,7 +212,8 @@ class ImportTable:
             found = self._resolved.get(id(node))
             if found is not None:
                 return found
-            return self.bindings.get(node.id, _EMPTY)
+            names = self.bindings if self._everywhere is None else self._everywhere
+            return names.get(node.id, _EMPTY)
         if isinstance(node, ast.Attribute):
             bases = self.qualified_names(node.value)
             if not bases:

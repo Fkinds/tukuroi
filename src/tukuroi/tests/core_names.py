@@ -554,6 +554,14 @@ class ImportTableTest(TestCase):
         with self.assertRaises(TypeError):
             table.bindings["x"] = frozenset()  # type: ignore[index]
 
+    def test_bindings_of_the_module_scope(self) -> None:
+        # The imports in a function or a class resolve the names, but are not
+        # the bindings of the module: one may be under global, or not.
+        code = "import a\ndef f():\n    global b\n    import b\nclass C:\n    import c\nif x:\n    import d\n"
+        table = ImportTable.from_tree(ast.parse(code))
+        self.assertEqual(dict(table.bindings), {"a": {"a"}, "d": {"d"}})
+        self.assertEqual(resolve(code, "b.x"), {"b.x"})
+
     def test_empty_module(self) -> None:
         table = ImportTable.from_tree(ast.parse(""))
         self.assertEqual(dict(table.bindings), {})
