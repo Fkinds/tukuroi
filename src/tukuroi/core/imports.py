@@ -12,8 +12,9 @@ The import goes on a new line after the last import at the top of the module,
 or else after its docstring, or else before its first statement. It is not
 merged into an import there: with ``formatter = "ruff"``, ruff sorts and merges
 the imports (I001, #140); without it, the import stays where it goes. When the
-name is bound to something else in the module, there is no clean way to import
-it, and the fix should not be offered.
+name is bound to something else in the module, or by an import under ``global``
+in a function or a class, there is no clean way to import it, nor to use the
+import of it that the module has, and the fix should not be offered.
 """
 
 import ast
@@ -52,6 +53,9 @@ def add_import(
     """
     wanted = f"{module}.{name}" if name else module
     for local, qualified in sorted(imports.bindings.items()):
+        # Once what imports the name under global runs, it is another thing.
+        if imports._deferred.get(local, qualified) - qualified:
+            continue
         if wanted in qualified:
             return Import(local, None)
         if name and module in qualified:
@@ -60,6 +64,10 @@ def add_import(
     # "import a.b" binds "a" as "import a.c" does: that is no clash.
     same = set() if name else {local}
     if imports.bindings.get(local, same) - same or local in _defined(source.tree):
+        return None
+    # The module has an import under global once its function runs: one of the
+    # same thing does not clash with it.
+    if imports._deferred.get(local, same) - same - {wanted}:
         return None
     if name:
         statement = f"from {module} import {name}"

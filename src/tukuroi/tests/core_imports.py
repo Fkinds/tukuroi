@@ -20,10 +20,20 @@ from ..core.names import ImportTable
 from ..core.source import Source
 
 
-def added(text: str, module: str, name: str | None = None) -> tuple[str, str] | None:
-    """The name to use, and the text with the import added, or ``None``."""
+def added(
+    text: str, module: str, name: str | None = None, *, scopes: bool = False
+) -> tuple[str, str] | None:
+    """
+    The name to use, and the text with the import added, or ``None``: with the
+    table of the whole module, or with that of its ``scopes``.
+    """
     source = Source.from_text(text)
-    result = add_import(source, ImportTable.from_tree(source.tree), module, name)
+    table = (
+        ImportTable.from_source(source)
+        if scopes
+        else ImportTable.from_tree(source.tree)
+    )
+    result = add_import(source, table, module, name)
     if result is None:
         return None
     fixes = [[result.edit]] if result.edit else []
@@ -40,24 +50,29 @@ class AddImportTest(TestCase):
             ("the module, alias", "import dataclasses as d\n", "dataclasses", "dataclass", "d.dataclass"),
             ("import, the same", "import os\n", "os", None, "os"),
             ("import, an alias", "import os as o\n", "os", None, "o"),
-            ("in a function", "def f():\n    from dataclasses import dataclass\n", "dataclasses", "dataclass", "dataclass"),
+            ("the same, again under global", "from dataclasses import dataclass\ndef f():\n    global dataclass\n    from dataclasses import dataclass\n", "dataclasses", "dataclass", "dataclass"),
         )  # fmt: skip
         for label, text, module, name, use in cases:
             with self.subTest(label):
                 self.assertEqual(added(text, module, name), (use, text))
 
-    def test_imported_under_global_in_a_function(self) -> None:
-        # The module has the name only once the function runs: it needs its
-        # own import.
-        text = "def f():\n    global dataclass\n    from dataclasses import dataclass\n"
-        source = Source.from_text(text)
-        result = add_import(
-            source, ImportTable.from_source(source), "dataclasses", "dataclass"
-        )
-        self.assertIsNotNone(result)
-        assert result is not None
-        self.assertEqual(result.name, "dataclass")
-        self.assertIsNotNone(result.edit)
+    def test_imported_in_a_function(self) -> None:
+        # The module does not have the name, or has it only once the function
+        # runs: it needs its own import.
+        line = "from dataclasses import dataclass\n"
+        cases = (
+            # (label, text, with the table of the scopes)
+            ("in a function", "def f():\n    from dataclasses import dataclass\n", False),
+            ("in a class", "class A:\n    from dataclasses import dataclass\n", False),
+            ("under global", "def f():\n    global dataclass\n    from dataclasses import dataclass\n", False),
+            ("under global, with the scopes", "def f():\n    global dataclass\n    from dataclasses import dataclass\n", True),
+        )  # fmt: skip
+        for label, text, scopes in cases:
+            with self.subTest(label):
+                self.assertEqual(
+                    added(text, "dataclasses", "dataclass", scopes=scopes),
+                    ("dataclass", line + text),
+                )
 
     def test_clash(self) -> None:
         cases = (
@@ -70,10 +85,38 @@ class AddImportTest(TestCase):
             ("in a tuple target", "a, dataclass = 1, 2\n", "dataclasses", "dataclass"),
             ("import, another module", "import other as os\n", "os", None),
             ("import, a variable", "os = 1\n", "os", None),
+            # The module has the name once the function runs.
+            ("under global in a function", "def f():\n    global dataclass\n    from attrs import dataclass\n", "dataclasses", "dataclass"),
+            ("import, under global in a function", "def f():\n    global os\n    import other as os\n", "os", None),
+            # Without the scopes, an import in a function may be under global.
+            ("in a function", "def f():\n    from attrs import dataclass\n", "dataclasses", "dataclass"),
+            ("imported, and in a function", "from dataclasses import dataclass\ndef f():\n    from attrs import dataclass\n", "dataclasses", "dataclass"),
         )  # fmt: skip
         for label, text, module, name in cases:
             with self.subTest(label):
                 self.assertIsNone(added(text, module, name))
+
+    def test_imported_also_under_global(self) -> None:
+        # The name is another thing once the function runs, but the module is
+        # still imported under its own.
+        text = "import dataclasses\nfrom dataclasses import dataclass\ndef f():\n    global dataclass\n    from attrs import dataclass\n"
+        self.assertEqual(
+            added(text, "dataclasses", "dataclass", scopes=True),
+            ("dataclasses.dataclass", text),
+        )
+
+    def test_clash_with_the_scopes(self) -> None:
+        cases = (
+            # (label, text, module, name)
+            ("under global in a function", "def f():\n    global dataclass\n    from attrs import dataclass\n", "dataclasses", "dataclass"),
+            ("under global in a class", "class A:\n    global dataclass\n    from attrs import dataclass\n", "dataclasses", "dataclass"),
+            ("import, under global in a function", "def f():\n    global os\n    import other as os\n", "os", None),
+            ("imported, and under global in a function", "from dataclasses import dataclass\ndef f():\n    global dataclass\n    from attrs import dataclass\n", "dataclasses", "dataclass"),
+            ("the module imported, and under global in a function", "import dataclasses\ndef f():\n    global dataclasses\n    import attrs as dataclasses\n", "dataclasses", None),
+        )  # fmt: skip
+        for label, text, module, name in cases:
+            with self.subTest(label):
+                self.assertIsNone(added(text, module, name, scopes=True))
 
     def test_where_it_goes(self) -> None:
         line = "from dataclasses import dataclass"
