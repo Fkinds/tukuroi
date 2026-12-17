@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UV_VERSION: "0.13.16"
+  UV_VERSION: "0.13.17"
 
 jobs:
   build:
