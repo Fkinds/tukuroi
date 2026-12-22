@@ -59,16 +59,16 @@ dev = [
     # PyYAML has no wheels for Python 3.15 yet, and uv builds nothing from
     # source (#136): commitizen, which needs PyYAML, and PyYAML stay out of
     # 3.15. Drop the markers once PyYAML has wheels for 3.15.
-    "commitizen ==4.20.1; python_version < '3.15'",
+    "commitizen ==4.20.6; python_version < '3.15'",
     "coverage ==7.18.0",
-    "prek ==0.6.1",
-    "ruff ==0.17.7",
+    "prek ==0.6.2",
+    "ruff ==0.17.8",
     "pyrefly ==1.5.3",
     # scripts/repository_settings.py reads .github/repository.yml.
     "pyyaml ==6.0.5; python_version < '3.15'",
     "zizmor ==1.33.1",
     # lint-imports checks the boundary of the engine (#169).
-    "import-linter ==2.17",
+    "import-linter ==2.18",
 ]
 docs = [
     "jinja2 == 3.1.6",
